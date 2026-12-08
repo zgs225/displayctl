@@ -81,17 +81,20 @@ changes the connected set, this gate prevents re-apply loops.
 
 ```toml
 [defaults]
-dpi = 168     # global DPI for GENERATED physical profiles
+dpi = 168           # mm-less fallback for GENERATED physical profiles
+policy = "min"      # PPI aggregation when a profile does not pin a value
+spread_limit = 1.5  # warn when max(ppi)/min(ppi) exceeds this (0 = off)
+# max_scale = 2.25 # ceiling on the SCALE (dpi/96), not on the dpi; unset = off
 ```
 
 X11 exposes exactly one global DPI (`Xft.dpi`), so a width-tier fallback makes
 the same panel render at different sizes depending on what is plugged in.
 `defaults.dpi` is pinned onto every *generated* profile: auto-arranged unknown
 combinations, `layout extend|mirror|single`, and `apply <WxH>`. Explicit
-profiles keep their own `[dpi]` (`value` or `tiers`); leave `dpi` unset (0) to
-keep the historical tier behaviour. Virtual sessions (XRDP/Sunshine) should
-keep `tiers = true` — their resolution is genuinely unknown until a client
-connects, and they run on the same `:0` screen.
+profiles keep their own `[dpi]` (`value` / `policy` / `tiers`); leave `dpi`
+unset (0) to keep the current DPI untouched. Virtual sessions (XRDP/Sunshine)
+should keep `tiers = true` — their resolution is genuinely unknown until a
+client connects, and they run on the same `:0` screen.
 
 ### v2 profile format (multi-output)
 
@@ -119,8 +122,12 @@ mode = "3840x2160"
 pos = "2560x0"
 
 [dpi]                        # X11 has ONE global DPI per screen
-tiers = true                 # auto from reference width, or: value = 144
-reference = "eDP-1"          # output the DPI keys off; default = primary
+value = 168                  # explicit pin: always wins
+tiers = true                 # width fallback for mm-less outputs
+reference = "eDP-1"          # that single output decides
+policy = "min"               # else: min | geomean | max over every output's PPI
+spread_limit = 1.5           # warn-only when max(ppi)/min(ppi) exceeds this
+# max_scale = 2.25           # ceiling on the SCALE (dpi/96), not on the dpi
 ```
 
 #### mode vocabulary
@@ -132,7 +139,41 @@ reference = "eDP-1"          # output the DPI keys off; default = primary
 | `"current"` | keep current mode (only adjust DPI/position) |
 | `"off"` | `--off` (disable this output) |
 
-#### DPI tiers
+#### DPI resolution: PPI + policy
+
+X11 has one global `Xft.dpi`, so several panels of different density must be
+collapsed into one number. Since sizes are multiplicative, the error is measured
+in log space and the aggregation happens on **PPI** (diagonal pixels per inch,
+from the mode + the panel's `WidthMM`/`HeightMM`), then snapped to a 25% ladder:
+
+```
+96  120  144  168  192  216        (clamp; ties round DOWN)
+```
+
+Decision order (locked):
+
+1. `value` — explicit pin, always wins.
+2. `reference` — that one output's PPI decides.
+3. `policy` — aggregate every connected output's PPI:
+   `min` (default; least dense wins = strict minimax), `geomean` (smallest mean
+   error), `max` (densest; only sane with per-output `--scale`).
+4. `tiers` — width fallback when **any** output reports `WidthMM == 0`
+   (Virtual-1 / RDP / Sunshine / EDID-less); warns once, never panics.
+5. `0` — leave the current DPI alone.
+
+`spread_limit` is **warn-only**: when `max(ppi)/min(ppi)` exceeds it, the DPI is
+still whatever the policy says — auto-enabling per-output `xrandr --scale`
+would cost a downsample blur plus a `--fb`/screenshot-coordinate rewrite, so it
+is not done.
+
+`max_scale` is a ceiling on the **scale** (`dpi/96`), not on the dpi: `1.5` means
+"never above 144", `2.25` means 216. It is applied to the raw PPI *before* the
+ladder snap (so a non-ladder-aligned ceiling such as `1.8` still lands on 168),
+it only ever lowers a value, and an explicit `value` pin ignores it. It can be set
+per profile or machine-wide in `[defaults]`; the profile-level value wins. Unset
+(`nil`) = no ceiling, i.e. only the ladder's own 216 clamp.
+
+Width tiers (mm-less fallback only):
 
 | reference width | DPI |
 |-----------------|-----|
@@ -141,16 +182,16 @@ reference = "eDP-1"          # output the DPI keys off; default = primary
 | ≥ 2000 | 144 |
 | < 2000 | 96 |
 
-> **Mixed-DPI note:** X11 cannot do true per-monitor DPI — there is one global
-> `Xft.dpi`. `reference` picks which screen the global DPI favours (usually the
-> primary/internal). Per-output `scale` is an optional bitmap-transform escape
-> hatch but introduces blur, so it is off by default.
+> **Mixed-DPI note:** X11 cannot do true per-monitor DPI. `min` deliberately
+> favours the sparsest panel (a 55" TV must not be rendered at laptop density).
+> Per-output `scale` is an optional bitmap-transform escape hatch but introduces
+> blur, so it is off by default.
 >
-> **Prefer a fixed `value` on physical profiles.** A `tiers` profile re-renders
-> that same panel at a different size whenever the reference width changes
-> (docking, resolution switch), which is visible in every toolkit and in the
-> eww/rofi sizes derived from `Xft.dpi`. `save` therefore writes the captured
-> DPI as a fixed `value`.
+> **Prefer a fixed `value` on physical profiles you have opinions about.** On
+> this laptop (189.0 ppi panel, 157.6 ppi dock external) every sane policy snaps
+> to 168, yet single-screen use pins 168 instead of the policy's 192 — that is a
+> comfort preference, so it stays an explicit `value`. `save` also writes the
+> captured DPI as a fixed `value`.
 
 #### Fingerprints
 

@@ -27,12 +27,15 @@ func newListCmd() *cobra.Command {
 }
 
 type profileJSON struct {
-	Name    string   `json:"name"`
-	Layout  string   `json:"layout"`
-	Outputs []string `json:"outputs"`
-	DPI     string   `json:"dpi"`
-	Default bool     `json:"default"`
-	Match   bool     `json:"match"`
+	Name        string   `json:"name"`
+	Layout      string   `json:"layout"`
+	Outputs     []string `json:"outputs"`
+	DPI         string   `json:"dpi"`
+	Policy      string   `json:"policy"`
+	SpreadLimit float64  `json:"spread_limit,omitempty"`
+	MaxScale    *float64 `json:"max_scale,omitempty"`
+	Default     bool     `json:"default"`
+	Match       bool     `json:"match"`
 }
 
 func runList(cmd *cobra.Command, jsonOut bool) error {
@@ -58,12 +61,15 @@ func runList(cmd *cobra.Command, jsonOut bool) error {
 		out := make([]profileJSON, 0, len(summaries))
 		for _, s := range summaries {
 			out = append(out, profileJSON{
-				Name:    s.Name,
-				Layout:  s.Layout,
-				Outputs: splitCSV(s.Outputs),
-				DPI:     s.DPI,
-				Default: s.Default,
-				Match:   matchesCurrent(s),
+				Name:        s.Name,
+				Layout:      s.Layout,
+				Outputs:     splitCSV(s.Outputs),
+				DPI:         s.DPI,
+				Policy:      s.Policy,
+				SpreadLimit: s.SpreadLimit,
+				MaxScale:    s.MaxScale,
+				Default:     s.Default,
+				Match:       matchesCurrent(s),
 			})
 		}
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(out)

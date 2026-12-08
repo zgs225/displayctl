@@ -19,9 +19,12 @@ func applyProfileV2(cfgDir string, p *profile.Profile) error {
 		return fmt.Errorf("discover outputs: %w", err)
 	}
 
-	plan, err := layout.Build(p, disc)
+	plan, err := layout.BuildWith(p, disc, machineDPIDefaults())
 	if err != nil {
 		return err
+	}
+	for _, warn := range plan.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", warn)
 	}
 
 	if len(plan.Args) > 0 {

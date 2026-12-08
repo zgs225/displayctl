@@ -211,3 +211,137 @@ func TestMatchIDsIncludesAlternatives(t *testing.T) {
 		t.Error("MatchAny must ignore empty ids")
 	}
 }
+
+// A profile may keep its explicit [dpi] value AND declare a PPI policy: the pin
+// still wins, and the policy is reported so `displayctl list` is self-describing.
+const policyBody = `default = false
+layout = "single"
+
+[outputs.eDP-1]
+mode = "2560x1600"
+pos = "0x0"
+primary = true
+
+[dpi]
+value = 168
+policy = "min"
+spread_limit = 1.5
+`
+
+func TestParseDPIPolicyFields(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "laptop-only", policyBody)
+
+	p, err := Load(dir, "laptop-only")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if p.DPI.Value == nil || *p.DPI.Value != 168 {
+		t.Errorf("dpi.value = %v, want 168 (the pin must survive the policy)", p.DPI.Value)
+	}
+	if p.DPI.Policy != "min" {
+		t.Errorf("dpi.policy = %q, want min", p.DPI.Policy)
+	}
+	if p.DPI.SpreadLimit != 1.5 {
+		t.Errorf("dpi.spread_limit = %v, want 1.5", p.DPI.SpreadLimit)
+	}
+	if p.DPI.Tiers != nil {
+		t.Errorf("dpi.tiers = %v, want absent", p.DPI.Tiers)
+	}
+	if p.DPI.MaxScale != nil {
+		t.Errorf("dpi.max_scale = %v, want absent", p.DPI.MaxScale)
+	}
+}
+
+// Backward compatibility: an old tiers-only profile keeps parsing and reporting
+// exactly as before (no policy in the cell).
+func TestSummarizeKeepsTiersOnlyProfiles(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "dock", v2Body) // [dpi] tiers = true, no policy
+
+	sums, err := List(dir)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(sums) != 1 {
+		t.Fatalf("List returned %d summaries, want 1", len(sums))
+	}
+	if got := sums[0].DPI; got != "tiers" {
+		t.Errorf("DPI cell = %q, want %q (unchanged tiers-only rendering)", got, "tiers")
+	}
+	if sums[0].Policy != "" {
+		t.Errorf("Policy = %q, want empty", sums[0].Policy)
+	}
+	if sums[0].SpreadLimit != 0 {
+		t.Errorf("SpreadLimit = %v, want 0", sums[0].SpreadLimit)
+	}
+}
+
+// A policy is surfaced in the DPI cell so the chosen aggregation is visible in
+// `displayctl list` / `list --json`.
+func TestSummarizeIncludesPolicy(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "laptop-only", policyBody)
+
+	sums, err := List(dir)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if got := sums[0].DPI; got != "168/min" {
+		t.Errorf("DPI cell = %q, want %q", got, "168/min")
+	}
+	if sums[0].Policy != "min" || sums[0].SpreadLimit != 1.5 {
+		t.Errorf("policy/spread_limit = %q/%v, want min/1.5", sums[0].Policy, sums[0].SpreadLimit)
+	}
+}
+
+// max_scale is a float SCALE (dpi/96), not a dpi: 2.25 must parse as 2.25 and
+// be nil (not 0) when absent.
+func TestParseMaxScaleIsFloatScale(t *testing.T) {
+	dir := t.TempDir()
+	body := `default = false
+layout = "single"
+
+[outputs.eDP-1]
+mode = "2560x1600"
+primary = true
+
+[dpi]
+tiers = true
+policy = "min"
+max_scale = 2.25
+`
+	writeProfile(t, dir, "capped", body)
+	p, err := Load(dir, "capped")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if p.DPI.MaxScale == nil || *p.DPI.MaxScale != 2.25 {
+		t.Fatalf("dpi.max_scale = %v, want 2.25 (a scale, not a dpi)", p.DPI.MaxScale)
+	}
+	if p.DPI.Tiers == nil || !*p.DPI.Tiers {
+		t.Error("dpi.tiers should still be true")
+	}
+
+	sums, err := List(dir)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if sums[0].MaxScale == nil || *sums[0].MaxScale != 2.25 {
+		t.Errorf("summary max_scale = %v, want 2.25", sums[0].MaxScale)
+	}
+	if got := sums[0].DPI; got != "tiers/min" {
+		t.Errorf("DPI cell = %q, want %q", got, "tiers/min")
+	}
+
+	// Absent stays nil (JSON omits it), like spread_limit.
+	dir2 := t.TempDir()
+	writeProfile(t, dir2, "plain", v2Body)
+	p2, err := Load(dir2, "plain")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if p2.DPI.MaxScale != nil {
+		t.Errorf("dpi.max_scale = %v, want nil", p2.DPI.MaxScale)
+	}
+}

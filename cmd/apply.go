@@ -88,6 +88,7 @@ func announceAuto(decision layout.Decision) {
 	}
 }
 
+// buildTempProfile builds a v1 profile for `apply <WxH>`.
 func buildTempProfile(mode string) *profile.Profile {
 	tiers := true
 	return &profile.Profile{
@@ -99,6 +100,44 @@ func buildTempProfile(mode string) *profile.Profile {
 		DPI: profile.DPIConfig{
 			Tiers: &tiers,
 		},
+	}
+}
+
+// legacyDPIOutputs gives the mm-aware view of the output a v1 profile drives,
+// so the legacy path feeds the same aggregation as the v2 path. Discovery
+// failure degrades to a mm-less synthetic output, which then uses the width
+// tiers (the historical VM/RDP behaviour).
+func legacyDPIOutputs(name, mode string) []xrandr.Output {
+	synthetic := xrandr.Output{Name: name, Connected: true, Mode: mode}
+	disc, err := xrandr.Discover()
+	if err != nil {
+		return []xrandr.Output{synthetic}
+	}
+	var active []xrandr.Output
+	for _, o := range disc {
+		if !o.Connected || !o.Active() {
+			continue
+		}
+		if o.Name == name {
+			return []xrandr.Output{o}
+		}
+		active = append(active, o)
+	}
+	if len(active) > 0 {
+		return active
+	}
+	return []xrandr.Output{synthetic}
+}
+
+// machineDPIDefaults is config.toml [defaults] in dpi.Config form: the
+// machine-wide knobs (policy, spread_limit, max_scale) a profile inherits when
+// it does not set them itself. value/reference/tiers stay per-profile decisions.
+func machineDPIDefaults() dpi.Config {
+	s := config.LoadSettings()
+	return dpi.Config{
+		Policy:      s.Policy(),
+		SpreadLimit: s.SpreadLimit(),
+		MaxScale:    s.MaxScale(),
 	}
 }
 
@@ -169,21 +208,18 @@ func applyProfileLegacy(cfgDir string, p *profile.Profile) error {
 		}
 	}
 
+	// The mm-less (framebuffer-width) tier path that used to live here was a
+	// second policy for one decision. The legacy single-output path now uses the
+	// same aggregation as v2 apply and the daemon.
 	var dpiValue int
 	if p.DPI.Value != nil {
 		dpiValue = *p.DPI.Value
-	} else if p.DPI.Tiers != nil && *p.DPI.Tiers {
-		var w int
-		var err error
-		if screenFallback {
-			w, _, err = xrandr.GetScreenSizeFromScreenLine()
-		} else {
-			w, _, err = xrandr.GetScreenSize()
+	} else {
+		decision := dpi.Resolve(legacyDPIOutputs(outputName, resolvedMode), layout.DPIConfigWith(p, machineDPIDefaults()))
+		dpiValue = decision.DPI
+		for _, warn := range decision.Warnings {
+			fmt.Fprintf(os.Stderr, "warning: %s\n", warn)
 		}
-		if err != nil {
-			return fmt.Errorf("get screen size: %w", err)
-		}
-		dpiValue = dpi.CalculateFromTiers(w)
 	}
 
 	if dpiValue > 0 {

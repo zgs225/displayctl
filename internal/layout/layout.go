@@ -22,12 +22,21 @@ type Plan struct {
 	DPI       int               // resolved global DPI; 0 = leave unchanged
 	Mode      string            // reference output's resolved mode (for hooks/display)
 	Reference string            // output name the DPI was keyed off
+	Warnings  []string          // non-fatal DPI warnings (mm-less fallback, ppi spread)
 	HookEnv   map[string]string // environment for post-switch hooks
 }
 
 // Plan resolves a v2 profile against the currently discovered outputs into a
-// concrete xrandr argument list and DPI value. It is a pure function.
+// concrete xrandr argument list and DPI value. It is a pure function; use
+// BuildWith to fold in machine-wide [defaults] from config.toml.
 func Build(p *profile.Profile, disc []xrandr.Output) (*Plan, error) {
+	return BuildWith(p, disc, dpi.Config{})
+}
+
+// BuildWith is Build plus machine-wide dpi defaults (config.toml [defaults]:
+// policy, spread_limit, max_scale). Profile-level [dpi] fields always win over
+// the defaults. Passing a zero defaults Config is exactly Build.
+func BuildWith(p *profile.Profile, disc []xrandr.Output, defaults dpi.Config) (*Plan, error) {
 	byName := make(map[string]xrandr.Output, len(disc))
 	var connected []string
 	for _, o := range disc {
@@ -39,6 +48,10 @@ func Build(p *profile.Profile, disc []xrandr.Output) (*Plan, error) {
 
 	var args []string
 	resolvedModes := make(map[string]string)
+	// dpiOutputs is the (mode, WidthMM, HeightMM) view of every output this
+	// profile actually turns on: the DPI aggregation needs physical sizes, so
+	// the resolved mode and the panel's mm must travel together.
+	var dpiOutputs []xrandr.Output
 
 	for _, name := range p.OutputNames() {
 		cfg := p.Outputs[name]
@@ -58,6 +71,14 @@ func Build(p *profile.Profile, disc []xrandr.Output) (*Plan, error) {
 			args = append(args, "--off")
 			continue
 		}
+		dpiOutputs = append(dpiOutputs, xrandr.Output{
+			Name:      name,
+			Connected: true,
+			Primary:   cfg.Primary,
+			Mode:      resolved,
+			WidthMM:   out.WidthMM,
+			HeightMM:  out.HeightMM,
+		})
 		if !skipMode && resolved != "" {
 			args = append(args, "--mode", resolved)
 			if cfg.Rate > 0 {
@@ -99,13 +120,14 @@ func Build(p *profile.Profile, disc []xrandr.Output) (*Plan, error) {
 		}
 	}
 
-	refName, refWidth := resolveReference(p, resolvedModes)
+	refName := resolveReference(p, resolvedModes)
 	dpiValue := 0
-	switch {
-	case p.DPI.Value != nil:
-		dpiValue = *p.DPI.Value
-	case p.DPI.Tiers != nil && *p.DPI.Tiers && refWidth > 0:
-		dpiValue = dpi.CalculateFromTiers(refWidth)
+	var warnings []string
+	if len(dpiOutputs) > 0 {
+		// One shared decision for every caller (v2 apply, daemon, legacy apply):
+		// value > reference > policy > tiers > 0, then the max_scale ceiling.
+		decision := dpi.Resolve(dpiOutputs, DPIConfigWith(p, defaults))
+		dpiValue, warnings = decision.DPI, decision.Warnings
 	}
 
 	return &Plan{
@@ -113,6 +135,7 @@ func Build(p *profile.Profile, disc []xrandr.Output) (*Plan, error) {
 		DPI:       dpiValue,
 		Mode:      resolvedModes[refName],
 		Reference: refName,
+		Warnings:  warnings,
 		HookEnv: map[string]string{
 			"DISPLAYCTL_OUTPUT":       refName,
 			"DISPLAYCTL_MODE":         resolvedModes[refName],
@@ -139,7 +162,33 @@ func resolveMode(mode string, out xrandr.Output) (resolved string, off, skipMode
 	}
 }
 
-func resolveReference(p *profile.Profile, resolvedModes map[string]string) (string, int) {
+// DPIConfig converts a profile's [dpi] table into the shared dpi.Config so the
+// v2 apply path, the daemon and the legacy apply path all decide identically.
+// A zero value for policy/spread_limit/max_scale means "unset".
+func DPIConfig(p *profile.Profile) dpi.Config {
+	return DPIConfigWith(p, dpi.Config{})
+}
+
+// DPIConfigWith is DPIConfig with machine-wide defaults merged in: profile-level
+// [dpi] values win, unset knobs are inherited from defaults.
+func DPIConfigWith(p *profile.Profile, defaults dpi.Config) dpi.Config {
+	cfg := dpi.Config{
+		Reference:   p.DPI.Reference,
+		Policy:      p.DPI.Policy,
+		SpreadLimit: p.DPI.SpreadLimit,
+		MaxScale:    p.DPI.MaxScale,
+		Tiers:       p.DPI.Tiers != nil && *p.DPI.Tiers,
+	}
+	if p.DPI.Value != nil {
+		cfg.Value = *p.DPI.Value
+	}
+	return cfg.WithDefaults(defaults)
+}
+
+// resolveReference returns the output the DPI/hook reporting is keyed off. The
+// aggregation itself sees every profile output; only an explicitly configured
+// [dpi] reference restricts the decision to a single output.
+func resolveReference(p *profile.Profile, resolvedModes map[string]string) string {
 	refName := p.DPI.Reference
 	if refName == "" {
 		for _, name := range p.OutputNames() {
@@ -157,8 +206,7 @@ func resolveReference(p *profile.Profile, resolvedModes map[string]string) (stri
 			}
 		}
 	}
-	width := modeWidth(resolvedModes[refName])
-	return refName, width
+	return refName
 }
 
 func modeWidth(mode string) int {

@@ -13,6 +13,7 @@ import (
 	"github.com/zgs225/displayctl/internal/dpi"
 	"github.com/zgs225/displayctl/internal/fingerprint"
 	"github.com/zgs225/displayctl/internal/hook"
+	"github.com/zgs225/displayctl/internal/layout"
 	"github.com/zgs225/displayctl/internal/profile"
 	"github.com/zgs225/displayctl/internal/randr"
 	"github.com/zgs225/displayctl/internal/xrandr"
@@ -125,28 +126,25 @@ func handleScreenChange() {
 }
 
 func refreshDPI(cfgDir string, disc []xrandr.Output) {
-	width := 0
-	var refName string
-	for _, o := range disc {
-		if o.Connected && o.Active() && o.Primary {
-			width, refName = o.ModeWidth(), o.Name
-			break
-		}
-	}
-	if width == 0 {
-		for _, o := range disc {
-			if o.Connected && o.Active() {
-				width, refName = o.ModeWidth(), o.Name
-				break
-			}
-		}
-	}
-	if width == 0 {
+	act := dpi.ActiveOutputs(disc)
+	if len(act) == 0 {
 		fmt.Fprintln(os.Stderr, "daemon: no active output to refresh DPI from")
 		return
 	}
 
-	dpiValue := effectiveDPI(lastProfile, width)
+	// One shared decision with the apply path: the whole active set is
+	// aggregated (value > reference > policy > tiers > 0), not just the
+	// primary output's mode width.
+	decision := dpi.Resolve(resizeOutputs(lastProfile, act), resizeDPIConfig(lastProfile))
+	for _, warn := range decision.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", warn)
+	}
+	dpiValue, refName := decision.DPI, decision.Reference
+	if dpiValue == 0 {
+		fmt.Fprintf(os.Stderr, "daemon: resize output=%s dpi=unchanged (no dpi policy)\n", refName)
+		return
+	}
+
 	if err := setXrandrDPI(dpiValue); err != nil {
 		fmt.Fprintf(os.Stderr, "daemon: set xrandr dpi: %v\n", err)
 	}
@@ -158,7 +156,7 @@ func refreshDPI(cfgDir string, disc []xrandr.Output) {
 	if err := setXcursorSize(xcursorSize); err != nil {
 		fmt.Fprintf(os.Stderr, "daemon: set xcursor size: %v\n", err)
 	}
-	fmt.Fprintf(os.Stderr, "daemon: resize output=%s dpi=%d\n", refName, dpiValue)
+	fmt.Fprintf(os.Stderr, "daemon: resize output=%s dpi=%d source=%s\n", refName, dpiValue, decision.Source)
 
 	hookEnv := map[string]string{
 		"DISPLAYCTL_OUTPUT":       refName,
@@ -171,12 +169,43 @@ func refreshDPI(cfgDir string, disc []xrandr.Output) {
 	}
 }
 
-// effectiveDPI resolves the DPI for a pure resize (fingerprint unchanged). A
-// profile with a fixed [dpi] value wins over the width-based tiers; nil or
-// tier-only profiles keep the historical tier behaviour.
-func effectiveDPI(p *profile.Profile, width int) int {
-	if p != nil && p.DPI.Value != nil {
-		return *p.DPI.Value
+// resizeOutputs restricts the active outputs to the ones the profile in effect
+// actually drives, so a resize does not aggregate an output the profile turned
+// off. Falls back to every active output when the profile is unknown or lists
+// nothing usable (legacy single-output profiles).
+func resizeOutputs(p *profile.Profile, act []xrandr.Output) []xrandr.Output {
+	if p == nil || len(p.Outputs) == 0 {
+		return act
 	}
-	return dpi.CalculateFromTiers(width)
+	var sel []xrandr.Output
+	for _, o := range act {
+		cfg, ok := p.Outputs[o.Name]
+		if !ok || cfg.Mode == "off" {
+			continue
+		}
+		sel = append(sel, o)
+	}
+	if len(sel) == 0 {
+		return act
+	}
+	return sel
+}
+
+// resizeDPIConfig is the [dpi] config of the profile in effect, with the
+// machine defaults from config.toml [defaults] merged in (profile-level knobs
+// win). With no remembered profile only the defaults apply and auto DPI stays
+// enabled, matching the historical tier behaviour for virtual outputs.
+func resizeDPIConfig(p *profile.Profile) dpi.Config {
+	settings := machineDPIDefaults()
+	if p != nil {
+		return layout.DPIConfigWith(p, settings)
+	}
+	settings.Tiers = true
+	return settings
+}
+
+// effectiveDPI resolves the global DPI for a pure resize (fingerprint
+// unchanged) from the same aggregation the apply path uses.
+func effectiveDPI(p *profile.Profile, outs []xrandr.Output) int {
+	return dpi.Resolve(resizeOutputs(p, dpi.ActiveOutputs(outs)), resizeDPIConfig(p)).DPI
 }

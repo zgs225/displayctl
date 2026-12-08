@@ -1,8 +1,10 @@
 package layout
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/zgs225/displayctl/internal/dpi"
 	"github.com/zgs225/displayctl/internal/fingerprint"
 	"github.com/zgs225/displayctl/internal/profile"
 	"github.com/zgs225/displayctl/internal/xrandr"
@@ -13,6 +15,9 @@ func intPtr(i int) *int    { return &i }
 
 func discovered(outputs ...xrandr.Output) []xrandr.Output { return outputs }
 
+// edp/dp1 are the mm-less fixtures (no WidthMM/HeightMM, as on Virtual-1,
+// RDP, Sunshine and EDID-less panels): they deliberately exercise the
+// width-tier fallback, not the PPI aggregation.
 func edp() xrandr.Output {
 	return xrandr.Output{
 		Name: "eDP-1", Connected: true, Primary: true, Mode: "2560x1600",
@@ -27,6 +32,20 @@ func dp1() xrandr.Output {
 		EDID:  "edidDP1",
 		Modes: []xrandr.Mode{{Name: "3840x2160", Preferred: true, Current: true}},
 	}
+}
+
+// edpMM/dp1MM are the same panels with the physical sizes xrandr reports:
+// 189.0 ppi laptop + 157.6 ppi 4K external.
+func edpMM() xrandr.Output {
+	o := edp()
+	o.WidthMM, o.HeightMM = 344, 215
+	return o
+}
+
+func dp1MM() xrandr.Output {
+	o := dp1()
+	o.WidthMM, o.HeightMM = 619, 348
+	return o
 }
 
 func dockProfile() *profile.Profile {
@@ -78,6 +97,8 @@ func TestPlanExtendArgs(t *testing.T) {
 	}
 }
 
+// mm-less fixtures (mm = 0): the aggregation cannot derive a PPI and must fall
+// back to the historical width tiers, keyed off the reference output.
 func TestPlanDPIFromReference(t *testing.T) {
 	plan, err := Build(dockProfile(), discovered(edp(), dp1()))
 	if err != nil {
@@ -85,6 +106,9 @@ func TestPlanDPIFromReference(t *testing.T) {
 	}
 	if plan.DPI != 144 { // tiers(2560) = 144
 		t.Errorf("DPI = %d, want 144 (tiers off eDP-1 width 2560)", plan.DPI)
+	}
+	if len(plan.Warnings) != 1 {
+		t.Errorf("warnings = %v, want one WidthMM=0 warning", plan.Warnings)
 	}
 
 	// Reference the 4K output instead
@@ -96,12 +120,83 @@ func TestPlanDPIFromReference(t *testing.T) {
 	}
 }
 
+// With physical sizes available the aggregation sees every profile output and
+// follows the locked policy ladder (min = least dense wins).
+func TestPlanDPIFromPPIAggregation(t *testing.T) {
+	for _, tc := range []struct {
+		policy string
+		want   int
+	}{
+		{"min", 168},     // 157.6 ppi (external) decides
+		{"geomean", 168}, // 172.6 ppi snaps to 168
+		{"max", 192},     // 189.0 ppi (laptop) decides
+	} {
+		p := dockProfile()
+		p.DPI = profile.DPIConfig{Tiers: boolPtr(true), Policy: tc.policy}
+		plan, err := Build(p, discovered(edpMM(), dp1MM()))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.policy, err)
+		}
+		if plan.DPI != tc.want {
+			t.Errorf("policy %s: DPI = %d, want %d", tc.policy, plan.DPI, tc.want)
+		}
+		if len(plan.Warnings) != 0 {
+			t.Errorf("policy %s: unexpected warnings %v", tc.policy, plan.Warnings)
+		}
+	}
+}
+
+// An explicit [dpi] reference still lets that single output decide.
+func TestPlanDPIExplicitReferenceSingleOutput(t *testing.T) {
+	p := dockProfile()
+	p.DPI = profile.DPIConfig{Tiers: boolPtr(true), Policy: "min", Reference: "eDP-1"}
+	plan, err := Build(p, discovered(edpMM(), dp1MM()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.DPI != 192 { // 189.0 ppi → 192, the external must not pull it down
+		t.Errorf("DPI = %d, want 192 (explicit reference eDP-1 decides)", plan.DPI)
+	}
+
+	p.DPI.Reference = "DP-1"
+	plan, _ = Build(p, discovered(edpMM(), dp1MM()))
+	if plan.DPI != 168 { // 157.6 ppi → 168
+		t.Errorf("DPI = %d, want 168 (explicit reference DP-1 decides)", plan.DPI)
+	}
+}
+
+// value > reference > policy: the pin always wins.
 func TestPlanDPIFixedValue(t *testing.T) {
 	p := dockProfile()
-	p.DPI = profile.DPIConfig{Value: intPtr(168)}
-	plan, _ := Build(p, discovered(edp(), dp1()))
+	p.DPI = profile.DPIConfig{Value: intPtr(168), Tiers: boolPtr(true), Policy: "max", Reference: "eDP-1"}
+	plan, _ := Build(p, discovered(edpMM(), dp1MM()))
 	if plan.DPI != 168 {
 		t.Errorf("DPI = %d, want fixed 168", plan.DPI)
+	}
+
+	// Same pin on a mm-less fixture: still 168, no fallback applied.
+	plan, _ = Build(p, discovered(edp(), dp1()))
+	if plan.DPI != 168 {
+		t.Errorf("DPI = %d, want fixed 168 on a mm-less fixture", plan.DPI)
+	}
+}
+
+// spread_limit breach is warn-only: it must not change the DPI.
+func TestPlanDPISpreadLimitWarnsOnly(t *testing.T) {
+	tv := dp1MM()
+	tv.WidthMM, tv.HeightMM = 1218, 685 // 80.1 ppi 4K TV
+
+	p := dockProfile()
+	p.DPI = profile.DPIConfig{Tiers: boolPtr(true), Policy: "min", SpreadLimit: 1.5}
+	plan, err := Build(p, discovered(edpMM(), tv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.DPI != 96 {
+		t.Errorf("DPI = %d, want 96 (min policy unaffected by the warning)", plan.DPI)
+	}
+	if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "spread_limit") {
+		t.Errorf("warnings = %v, want one spread_limit warning", plan.Warnings)
 	}
 }
 
@@ -297,3 +392,55 @@ func TestPinDPIFixesGeneratedTierDPI(t *testing.T) {
 		t.Errorf("plan DPI = %d, want pinned 168 (was tiers)", plan.DPI)
 	}
 }
+
+// BuildWith folds in machine-wide [defaults] (config.toml) while Build stays a
+// pure function with no settings: a profile-level max_scale wins over the
+// default, and the default applies when the profile leaves it unset.
+func TestPlanDPIMaxScaleFromDefaults(t *testing.T) {
+	// 189.0 ppi laptop panel alone: no ceiling → 192.
+	p := dockProfile()
+	p.Outputs = map[string]*profile.OutputConfig{"eDP-1": {Mode: "2560x1600", Pos: "0x0", Primary: true}}
+	p.DPI = profile.DPIConfig{Tiers: boolPtr(true), Policy: "min"}
+
+	plain, err := Build(p, discovered(edpMM()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.DPI != 192 {
+		t.Fatalf("Build DPI = %d, want 192 (no ceiling; Build must not read settings)", plain.DPI)
+	}
+
+	defaults := dpi.Config{MaxScale: f64Ptr(1.5)}
+	withDefaults, err := BuildWith(p, discovered(edpMM()), defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withDefaults.DPI != 144 {
+		t.Errorf("BuildWith default max_scale=1.5 → DPI %d, want 144", withDefaults.DPI)
+	}
+
+	// Profile-level ceiling wins over the machine default.
+	p.DPI.MaxScale = f64Ptr(2.25)
+	override, err := BuildWith(p, discovered(edpMM()), defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if override.DPI != 192 {
+		t.Errorf("profile max_scale=2.25 → DPI %d, want 192 (profile wins over defaults)", override.DPI)
+	}
+}
+
+// A pinned value is absolute: no ceiling can move it.
+func TestPlanDPIMaxScaleNeverOverridesPin(t *testing.T) {
+	p := dockProfile()
+	p.DPI = profile.DPIConfig{Value: intPtr(168), Tiers: boolPtr(true), MaxScale: f64Ptr(1.0)}
+	plan, err := BuildWith(p, discovered(edpMM(), dp1MM()), dpi.Config{MaxScale: f64Ptr(1.0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.DPI != 168 {
+		t.Errorf("DPI = %d, want 168 (pin beats every ceiling)", plan.DPI)
+	}
+}
+
+func f64Ptr(v float64) *float64 { return &v }

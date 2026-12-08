@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	toml "github.com/pelletier/go-toml/v2"
@@ -43,10 +44,27 @@ type Match struct {
 }
 
 // DPIConfig controls the (global) DPI. X11 only supports one DPI per screen.
+//
+// Decision order (locked): value > reference (that single output) > policy
+// (aggregate every output's PPI) > tiers (width fallback for mm-less outputs)
+// > 0 (leave the current DPI alone).
 type DPIConfig struct {
-	Value     *int   `toml:"value,omitempty"`     // fixed DPI; takes priority over tiers
-	Tiers     *bool  `toml:"tiers,omitempty"`     // auto-calculate from reference width
-	Reference string `toml:"reference,omitempty"` // output name tiers keys off; default primary
+	Value     *int   `toml:"value,omitempty"`     // fixed DPI; always wins
+	Tiers     *bool  `toml:"tiers,omitempty"`     // width-tier fallback when no output reports mm
+	Reference string `toml:"reference,omitempty"` // output name; that single output decides
+
+	// Policy aggregates the connected outputs' PPI into one global DPI:
+	// "min" (default: least dense wins, strict minimax), "geomean" or "max".
+	// Empty keeps the historical width-tier behaviour for mm-less setups.
+	Policy string `toml:"policy,omitempty"`
+	// SpreadLimit warns (never rewrites the DPI) when max(ppi)/min(ppi) on the
+	// active outputs exceeds it. 0 disables the check.
+	SpreadLimit float64 `toml:"spread_limit,omitempty"`
+	// MaxScale is an upper bound on the SCALE (dpi/96), not on the dpi:
+	// 2.25 means "never above 216 dpi", 1.5 means 144. It is applied to the raw
+	// PPI before the ladder snap and only ever lowers the result, never raises
+	// it. nil = no ceiling (the ladder's own 216 clamp still applies).
+	MaxScale *float64 `toml:"max_scale,omitempty"`
 }
 
 // Profile is a display configuration. A profile is either v2 (Outputs map) or
@@ -242,14 +260,17 @@ func profileNames(dir string) []string {
 }
 
 type ProfileSummary struct {
-	Name     string
-	Layout   string
-	Outputs  string
-	Mode     string // legacy: single mode; v2: joined modes
-	DPI      string
-	Default  bool
-	MatchID  string
-	MatchIDs []string
+	Name        string
+	Layout      string
+	Outputs     string
+	Mode        string   // legacy: single mode; v2: joined modes
+	DPI         string   // "<value|tiers|auto|none>[/<policy>]"
+	Policy      string   // [dpi] policy ("" when unset)
+	SpreadLimit float64  // [dpi] spread_limit (0 when unset)
+	MaxScale    *float64 // [dpi] max_scale (nil when unset)
+	Default     bool
+	MatchID     string
+	MatchIDs    []string
 }
 
 func List(dir string) ([]ProfileSummary, error) {
@@ -265,20 +286,33 @@ func List(dir string) ([]ProfileSummary, error) {
 }
 
 func summarize(name string, p *Profile) ProfileSummary {
-	dpiStr := "none"
-	if p.DPI.Value != nil {
-		dpiStr = fmt.Sprintf("%d", *p.DPI.Value)
-	} else if p.DPI.Tiers != nil && *p.DPI.Tiers {
-		dpiStr = "tiers"
+	// The DPI cell is self-describing: <base>[/<policy>] where base is the
+	// explicit value, the width-tier fallback, or "auto" when only a policy is
+	// configured.
+	base := "none"
+	switch {
+	case p.DPI.Value != nil:
+		base = strconv.Itoa(*p.DPI.Value)
+	case p.DPI.Tiers != nil && *p.DPI.Tiers:
+		base = "tiers"
+	case p.DPI.Policy != "":
+		base = "auto"
+	}
+	dpiStr := base
+	if p.DPI.Policy != "" {
+		dpiStr = base + "/" + p.DPI.Policy
 	}
 
 	s := ProfileSummary{
-		Name:     name,
-		Layout:   p.Layout,
-		DPI:      dpiStr,
-		Default:  p.Default,
-		MatchID:  p.MatchID(),
-		MatchIDs: p.MatchIDs(),
+		Name:        name,
+		Layout:      p.Layout,
+		DPI:         dpiStr,
+		Policy:      p.DPI.Policy,
+		SpreadLimit: p.DPI.SpreadLimit,
+		MaxScale:    p.DPI.MaxScale,
+		Default:     p.Default,
+		MatchID:     p.MatchID(),
+		MatchIDs:    p.MatchIDs(),
 	}
 	if p.IsLegacy() {
 		s.Mode = p.Output.Mode
