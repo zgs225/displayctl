@@ -201,6 +201,22 @@ branch), so `save` also records the name-independent **EDID-set fingerprint**
 in `ids`. A profile matches when any of its ids equals either current
 fingerprint, which keeps saved dock profiles matching across re-enumerations.
 
+Matching alone is not enough: a profile is *keyed* by the output names that
+were live when it was saved, so `apply` resolves every key onto the output that
+is connected now, in this order (each live output is claimed at most once):
+
+1. **same name** — nothing moved;
+2. **same EDID hash**, taken from the `match.outputs` labels (`DP-1-1:df140b96`);
+3. **same role** — leftover keys pair with leftover outputs
+   (internal `eDP-`/`LVDS-` ↔ internal, external ↔ external) only when the
+   counts line up *and* the target advertises the configured mode. This is what
+   rescues a monitor whose EDID readout differs between SST and MST.
+
+If a key resolves to nothing it is skipped as before (`manage = "full"` then
+turns the leftover output off), so a genuinely unplugged monitor is never
+invented. The same mapping applies to the `[dpi] reference` and to the names
+exported to post-switch hooks (`DISPLAYCTL_OUTPUT`).
+
 ### Legacy v1 format (still supported, read-only)
 
 The original single-output `[output]` profiles (xrdp / sunshine / monitor) keep

@@ -53,10 +53,19 @@ func BuildWith(p *profile.Profile, disc []xrandr.Output, defaults dpi.Config) (*
 	// the resolved mode and the panel's mm must travel together.
 	var dpiOutputs []xrandr.Output
 
-	for _, name := range p.OutputNames() {
-		cfg := p.Outputs[name]
+	// A profile is keyed by the output names that were live when it was saved,
+	// and dock enumeration is not stable: the same monitor is DP-1 while the
+	// link is SST and DP-1-1 behind an MST branch. Map every profile key onto
+	// the output that is connected now, otherwise a name-insensitive EDID
+	// fingerprint match would plan nothing for the external screen (and
+	// manage=full would even switch it off) while still reporting success.
+	nameMap := resolveOutputNames(p, disc)
+
+	for _, key := range p.OutputNames() {
+		cfg := p.Outputs[key]
+		name, mapped := nameMap[key]
 		out, isConn := byName[name]
-		if !isConn || !out.Connected {
+		if !mapped || !isConn || !out.Connected || cfg == nil {
 			// Cannot configure an output that isn't connected; skip it.
 			continue
 		}
@@ -112,21 +121,30 @@ func BuildWith(p *profile.Profile, disc []xrandr.Output, defaults dpi.Config) (*
 
 	// manage=full: disable connected outputs the profile does not mention.
 	if p.ManageMode() == "full" {
+		managed := make(map[string]bool, len(nameMap))
+		for _, name := range nameMap {
+			managed[name] = true
+		}
 		sort.Strings(connected)
 		for _, name := range connected {
-			if _, inProfile := p.Outputs[name]; !inProfile {
+			if !managed[name] {
 				args = append(args, "--output", name, "--off")
 			}
 		}
 	}
 
-	refName := resolveReference(p, resolvedModes)
+	refName := resolveReference(p, nameMap, resolvedModes)
 	dpiValue := 0
 	var warnings []string
 	if len(dpiOutputs) > 0 {
 		// One shared decision for every caller (v2 apply, daemon, legacy apply):
 		// value > reference > policy > tiers > 0, then the max_scale ceiling.
-		decision := dpi.Resolve(dpiOutputs, DPIConfigWith(p, defaults))
+		dpiCfg := DPIConfigWith(p, defaults)
+		// The profile's [dpi] reference is one of its own (possibly stale) keys.
+		if actual, ok := nameMap[dpiCfg.Reference]; ok {
+			dpiCfg.Reference = actual
+		}
+		decision := dpi.Resolve(dpiOutputs, dpiCfg)
 		dpiValue, warnings = decision.DPI, decision.Warnings
 	}
 
@@ -187,26 +205,161 @@ func DPIConfigWith(p *profile.Profile, defaults dpi.Config) dpi.Config {
 
 // resolveReference returns the output the DPI/hook reporting is keyed off. The
 // aggregation itself sees every profile output; only an explicitly configured
-// [dpi] reference restricts the decision to a single output.
-func resolveReference(p *profile.Profile, resolvedModes map[string]string) string {
-	refName := p.DPI.Reference
-	if refName == "" {
-		for _, name := range p.OutputNames() {
-			if p.Outputs[name].Primary {
-				refName = name
+// [dpi] reference restricts the decision to a single output. The returned name
+// is always a live output name (profile keys are run through nameMap).
+func resolveReference(p *profile.Profile, nameMap map[string]string, resolvedModes map[string]string) string {
+	if actual, ok := nameMap[p.DPI.Reference]; ok {
+		return actual
+	}
+	for _, key := range p.OutputNames() {
+		if cfg := p.Outputs[key]; cfg != nil && cfg.Primary {
+			if actual, ok := nameMap[key]; ok {
+				return actual
+			}
+		}
+	}
+	for _, key := range p.OutputNames() {
+		if actual, ok := nameMap[key]; ok {
+			if _, live := resolvedModes[actual]; live {
+				return actual
+			}
+		}
+	}
+	return ""
+}
+
+// resolveOutputNames maps a profile's output keys onto the outputs that are
+// connected right now. Connector names are not part of a monitor's identity:
+// the same panel appears as DP-1 on an SST link and as DP-1-1 behind an MST
+// branch, and its EDID readout may differ between the two, so neither the name
+// nor the EDID hash alone is reliable. Resolution order per key, first hit wins
+// and every live output is claimed at most once:
+//
+//  1. the same name — nothing moved;
+//  2. the same EDID hash, from the [match] outputs labels ("name:hash");
+//  3. the same role — leftover keys pair with leftover outputs
+//     (internal↔internal, external↔external) when the counts line up and the
+//     target really advertises the configured mode.
+//
+// A key that resolves to nothing keeps the old behaviour: it is skipped, and
+// manage=full switches the leftover output off.
+func resolveOutputNames(p *profile.Profile, disc []xrandr.Output) map[string]string {
+	var live []xrandr.Output
+	for _, o := range disc {
+		if o.Connected {
+			live = append(live, o)
+		}
+	}
+	keys := p.OutputNames()
+	mapped := make(map[string]string, len(keys))
+	used := make(map[string]bool, len(live))
+
+	// 1. identical name.
+	for _, key := range keys {
+		for _, o := range live {
+			if o.Name == key && !used[o.Name] {
+				mapped[key] = o.Name
+				used[o.Name] = true
 				break
 			}
 		}
 	}
-	if refName == "" {
-		for _, name := range p.OutputNames() {
-			if _, ok := resolvedModes[name]; ok {
-				refName = name
+
+	// 2. identical EDID hash.
+	want := map[string][]string{} // profile key → saved EDID hashes
+	if p.Match != nil {
+		for _, label := range p.Match.Outputs {
+			name, hash, ok := strings.Cut(label, ":")
+			if !ok || name == "" || hash == "" {
+				continue
+			}
+			want[name] = append(want[name], hash)
+		}
+	}
+	for _, key := range keys {
+		if _, ok := mapped[key]; ok {
+			continue
+		}
+		for _, hash := range want[key] {
+			if name, ok := takeByEDID(live, used, hash); ok {
+				mapped[key] = name
+				used[name] = true
 				break
 			}
 		}
 	}
-	return refName
+
+	// 3. same role, only when nothing else identifies the output.
+	var pendingKeys []string
+	for _, key := range keys {
+		if _, ok := mapped[key]; !ok {
+			pendingKeys = append(pendingKeys, key)
+		}
+	}
+	var pendingLive []xrandr.Output
+	for _, o := range live {
+		if !used[o.Name] {
+			pendingLive = append(pendingLive, o)
+		}
+	}
+	for _, internal := range []bool{true, false} {
+		var ks []string
+		for _, key := range pendingKeys {
+			if isInternal(key) == internal {
+				ks = append(ks, key)
+			}
+		}
+		var ls []xrandr.Output
+		for _, o := range pendingLive {
+			if isInternal(o.Name) == internal {
+				ls = append(ls, o)
+			}
+		}
+		if len(ks) == 0 || len(ks) != len(ls) {
+			continue
+		}
+		sort.Strings(ks)
+		sort.Slice(ls, func(i, j int) bool { return ls[i].Name < ls[j].Name })
+		for i, key := range ks {
+			if !supportsMode(p.Outputs[key], ls[i]) {
+				continue
+			}
+			mapped[key] = ls[i].Name
+			used[ls[i].Name] = true
+		}
+	}
+	return mapped
+}
+
+// takeByEDID returns the first unclaimed live output whose EDID hashes to hash.
+func takeByEDID(live []xrandr.Output, used map[string]bool, hash string) (string, bool) {
+	for _, o := range live {
+		if used[o.Name] || o.EDID == "" {
+			continue
+		}
+		if fingerprint.EDIDHash(o.EDID) == hash {
+			return o.Name, true
+		}
+	}
+	return "", false
+}
+
+// supportsMode guards the role fallback: a profile must never push its recorded
+// geometry onto an unrelated monitor that cannot display it.
+func supportsMode(cfg *profile.OutputConfig, o xrandr.Output) bool {
+	if cfg == nil {
+		return false
+	}
+	switch cfg.Mode {
+	case "", "off", "current", "preferred", "auto":
+		return true
+	}
+	for _, m := range o.Modes {
+		if m.Name == cfg.Mode {
+			return true
+		}
+	}
+	return false
 }
 
 func modeWidth(mode string) int {

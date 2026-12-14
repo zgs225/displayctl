@@ -20,14 +20,25 @@ type Ref struct {
 	EDID string // full EDID hex string; "" for virtual/edid-less outputs
 }
 
+// EDIDHash returns the short hash fingerprint uses for one output's EDID, or
+// "" when the output has no EDID (virtual outputs). It is the building block of
+// Ref.Label and of the name-independent EDID-set fingerprint; layout reuses it
+// to recognise a saved output under a different connector name.
+func EDIDHash(edid string) string {
+	if edid == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(edid))
+	return hex.EncodeToString(sum[:])[:8]
+}
+
 // Label returns a compact, human-readable identifier for the ref:
 // "eDP-1:ab12cd34" for physical outputs, bare "Virtual-1" for virtual ones.
 func (r Ref) Label() string {
 	if r.EDID == "" {
 		return r.Name
 	}
-	sum := sha256.Sum256([]byte(r.EDID))
-	return r.Name + ":" + hex.EncodeToString(sum[:])[:8]
+	return r.Name + ":" + EDIDHash(r.EDID)
 }
 
 // Compute returns a stable, order-independent fingerprint id for a set of refs.
@@ -55,8 +66,7 @@ func ComputeEDIDs(refs []Ref) string {
 		if r.EDID == "" {
 			return ""
 		}
-		sum := sha256.Sum256([]byte(r.EDID))
-		hashes = append(hashes, hex.EncodeToString(sum[:])[:8])
+		hashes = append(hashes, EDIDHash(r.EDID))
 	}
 	sort.Strings(hashes)
 	sum := sha256.Sum256([]byte(strings.Join(hashes, ";")))
